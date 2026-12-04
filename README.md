@@ -79,7 +79,7 @@ MODEL=my-model SWAP_UNIT=llama-swap IMG=my-patched-image speed/abtest.sh some_mo
 
 # omp-ppq-model-refresh
 
-Refreshes `~/.omp/agent/models.yml` with the current ppq.ai chat-model list. `./omp-ppq-model-refresh` updates the file and keeps the old one as `.bak`; `--check` only reports whether the list is stale. Set `PPQ_AI_API_KEY` in your environment: omp reads it at runtime, and the key is never written to the config.
+Refreshes `~/.omp/agent/models.yml` with the current ppq.ai chat-model list. `./omp-ppq-model-refresh` updates the file and keeps the old one as `.bak`; `--check` only reports whether the list is stale. Set `PPQ_AI_API_KEY` in your environment: omp reads it at runtime, and the key is never written to the config. Only the marked ppq.ai section is touched; other providers in the file (daemon, maple.ai, ...) are preserved — see `maple-model-refresh`, which manages its section the same way.
 
 # maple-model-refresh
 
