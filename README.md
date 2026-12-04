@@ -10,6 +10,7 @@ The largest part is `llm-bench/`: the measurements behind running a 35B mixture-
 
 - [`llm-bench/`](#llm-bench): benchmarks for a local llama.cpp server
 - [`omp-ppq-model-refresh`](#omp-ppq-model-refresh): keeps omp's ppq.ai model list current
+- [`maple-model-refresh`](#maple-model-refresh): keeps the omp and pi maple.ai model lists current
 - [`gen-cde-wallpapers`](#gen-cde-wallpapers): CDE-style wallpapers for Omarchy themes
 - [`remote-makepkg.sh`](#remote-makepkgsh): builds an Arch PKGBUILD on another machine
 - [`github-to-gitea.sh`](#github-to-giteash): copies GitHub repositories into Gitea
@@ -79,6 +80,10 @@ MODEL=my-model SWAP_UNIT=llama-swap IMG=my-patched-image speed/abtest.sh some_mo
 # omp-ppq-model-refresh
 
 Refreshes `~/.omp/agent/models.yml` with the current ppq.ai chat-model list. `./omp-ppq-model-refresh` updates the file and keeps the old one as `.bak`; `--check` only reports whether the list is stale. Set `PPQ_AI_API_KEY` in your environment: omp reads it at runtime, and the key is never written to the config.
+
+# maple-model-refresh
+
+Refreshes the maple.ai model lists in `~/.omp/agent/models.yml` and `~/.pi/agent/models.json` from the catalog of the local Maple proxy (the `maple-proxy` systemd user service, `127.0.0.1:8080` by default). maple.ai has no public REST API: its remote enclave only speaks an attested protocol, so the local proxy is both the API endpoint and the model catalog. `./maple-model-refresh` touches only the marked maple.ai section of each file and keeps the old ones as `.bak`; `--check` reports drift without writing; `--omp-only` and `--pi-only` limit it to one config. Set `MAPLE_API_KEY` in your environment: both tools read it at runtime, and the key is never written to the configs. Requires the proxy to be running (`systemctl --user start maple-proxy`).
 
 # gen-cde-wallpapers
 

@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Refresh the maple.ai model lists in ~/.omp/agent/models.yml and ~/.pi/agent/models.json.
+
+maple.ai is reached through a local proxy (the maple-proxy systemd user
+service, default http://127.0.0.1:8080/v1) that serves the OpenAI-compatible
+catalog at GET /v1/models. This script keeps the static model lists current
+from that catalog, so new maple models appear without a manual edit. It
+updates only the marked maple.ai section of models.yml and the maple.ai
+provider of models.json; everything else in both files is left alone.
+
+Usage:
+  maple-model-refresh                 # refresh both configs (backs up .bak)
+  maple-model-refresh --check         # report drift; write nothing; exit 1 if stale
+  maple-model-refresh --pi-only       # skip the omp config
+  maple-model-refresh --omp-only      # skip the pi config
+
+Settings:
+  MAPLE_API_KEY    required; the proxy checks it on every /v1/ request
+  MAPLE_PROXY_URL  proxy base URL, default http://127.0.0.1:8080/v1
+
+Chat models ("generate" task) are listed. Embedding, speech and transcribe
+models are not: omp and pi use these configs for chat.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
+PROVIDER_NAME = "maple.ai"
+API_KIND = "openai-completions"
+API_KEY_ENV = "MAPLE_API_KEY"
+OMP_OUT = os.path.expanduser("~/.omp/agent/models.yml")
+PI_OUT = os.path.expanduser("~/.pi/agent/models.json")
+
+# The omp models.yml section this script owns, between these markers.
+BEGIN_MARK = f"  # BEGIN {PROVIDER_NAME} (managed by maple-model-refresh; do not hand-edit)"
+END_MARK = f"  # END {PROVIDER_NAME}"
+
+# Guard against wiping the lists during a proxy outage or a catalog glitch:
+# refuse to shrink the list below this fraction of the existing entry count.
+MIN_RETAINED_FRACTION = 0.5
+
+
+def fetch_models(base_url: str, api_key: str) -> list[dict]:
+    req = urllib.request.Request(
+        f"{base_url}/models",
+        headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.load(resp)
+    chat = [m for m in payload.get("data") or [] if "generate" in m.get("tasks", []) and m.get("id")]
+    chat.sort(key=lambda m: m["id"])
+    return chat
+
+
+def yq(s: str) -> str:
+    """Double-quote a YAML scalar, escaping backslashes, quotes, controls."""
+    out = s.replace("\\", "\\\\").replace('"', '\\"')
+    out = "".join(ch if ch >= " " else f"\\{ord(ch):02X}" for ch in out)
+    return f'"{out}"'
+
+
+def render_omp_section(models: list[dict], base_url: str) -> str:
+    lines = [
+        BEGIN_MARK,
+        f"  {PROVIDER_NAME}:",
+        f"    baseUrl: {base_url}",
+        f"    api: {API_KIND}",
+        f"    apiKey: {API_KEY_ENV}",
+        "    models:",
+    ]
+    for m in models:
+        lines.append(f"      - id: {yq(m['id'])}")
+        lines.append(f"        name: {yq(m.get('display_name') or m['id'])}")
+    lines.append(END_MARK)
+    return "\n".join(lines)
+
+
+def splice_omp(text: str, section: str) -> str:
+    """Replace the marked section, or the whole existing maple.ai provider block."""
+    if BEGIN_MARK in text:
+        pre, rest = text.split(BEGIN_MARK, 1)
+        _, post = rest.split(END_MARK, 1)
+        return pre + section + post
+    lines = text.splitlines(keepends=True)
+    start = next(i for i, l in enumerate(lines) if l.rstrip("\n") == f"  {PROVIDER_NAME}:")
+    end = next(
+        (
+            i
+            for i in range(start + 1, len(lines))
+            if lines[i].startswith("  ") and not lines[i].startswith("   ") and lines[i].strip()
+        ),
+        len(lines),
+    )
+    return "".join(lines[:start]) + section + "\n" + "".join(lines[end:])
+
+
+def omp_section_ids(text: str) -> list[str]:
+    """Current id list of the omp maple.ai section, however it was written."""
+    import re
+
+    if BEGIN_MARK in text:
+        body = text.split(BEGIN_MARK, 1)[1].split(END_MARK, 1)[0]
+        return re.findall(r"^\s+- id: \"?([^\"\n]+)\"?\s*$", body, re.M)
+    m = re.search(rf"^  {re.escape(PROVIDER_NAME)}:\n(?:    .*\n|      .*\n)*", text, re.M)
+    return re.findall(r"^\s+- id: \"?([^\"\n]+)\"?\s*$", m.group(0), re.M) if m else []
+
+
+def render_pi_provider(models: list[dict], base_url: str) -> dict:
+    entries = []
+    for m in models:
+        caps = m.get("capabilities", {})
+        entries.append(
+            {
+                "id": m["id"],
+                "name": m.get("display_name") or m["id"],
+                "reasoning": bool(caps.get("reasoning")),
+                "input": ["text"] + (["image"] if caps.get("vision") else []),
+                "contextWindow": m.get("context_window"),
+                "maxTokens": m.get("max_completion_tokens"),
+            }
+        )
+    return {"baseUrl": base_url, "api": API_KIND, "apiKey": API_KEY_ENV, "models": entries}
+
+
+def write_atomic(path: str, text: str) -> None:
+    out_dir = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(dir=out_dir, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def backup(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as src, open(path + ".bak", "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+        except OSError:
+            pass  # best-effort backup; don't block the refresh
+
+
+def validate_omp(text: str, expect_ids: list[str]) -> None:
+    import yaml
+
+    doc = yaml.safe_load(text)
+    provider = doc["providers"][PROVIDER_NAME]
+    ids = [m["id"] for m in provider["models"]]
+    assert ids == expect_ids, f"omp roundtrip mismatch: {ids} != {expect_ids}"
+    assert provider["baseUrl"].startswith("http"), "bad baseUrl"
+
+
+def validate_pi(text: str, expect_ids: list[str]) -> None:
+    doc = json.loads(text)
+    provider = doc["providers"][PROVIDER_NAME]
+    ids = [m["id"] for m in provider["models"]]
+    assert ids == expect_ids, f"pi roundtrip mismatch: {ids} != {expect_ids}"
+
+
+def pi_provider_ids(path: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        return [m["id"] for m in doc["providers"].get(PROVIDER_NAME, {}).get("models", [])]
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return []
+
+
+def refresh_omp(models: list[dict], base_url: str) -> bool:
+    with open(OMP_OUT, encoding="utf-8") as f:
+        current = f.read()
+    section = render_omp_section(models, base_url)
+    if BEGIN_MARK in current:
+        body = current.split(BEGIN_MARK, 1)[1].split(END_MARK, 1)[0]
+        if body + END_MARK == section[len(BEGIN_MARK):]:
+            print(f"{OMP_OUT}: already current ({len(models)} models)")
+            return False
+    updated = splice_omp(current, section)
+    validate_omp(updated, [m["id"] for m in models])
+    backup(OMP_OUT)
+    write_atomic(OMP_OUT, updated)
+    print(f"wrote {OMP_OUT}: {len(models)} chat models")
+    return True
+
+
+def refresh_pi(models: list[dict], base_url: str) -> bool:
+    with open(PI_OUT, encoding="utf-8") as f:
+        doc = json.load(f)
+    provider = render_pi_provider(models, base_url)
+    if doc["providers"].get(PROVIDER_NAME) == provider:
+        print(f"{PI_OUT}: already current ({len(models)} models)")
+        return False
+    doc["providers"][PROVIDER_NAME] = provider
+    text = json.dumps(doc, indent=2) + "\n"
+    validate_pi(text, [m["id"] for m in models])
+    backup(PI_OUT)
+    write_atomic(PI_OUT, text)
+    print(f"wrote {PI_OUT}: {len(models)} chat models")
+    return True
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--check", action="store_true", help="report drift only")
+    ap.add_argument("--omp-only", action="store_true", help="skip the pi config")
+    ap.add_argument("--pi-only", action="store_true", help="skip the omp config")
+    args = ap.parse_args()
+
+    api_key = os.environ.get(API_KEY_ENV)
+    if not api_key:
+        print(f"error: {API_KEY_ENV} not set", file=sys.stderr)
+        return 2
+    base_url = os.environ.get("MAPLE_PROXY_URL", DEFAULT_BASE_URL)
+
+    try:
+        models = fetch_models(base_url, api_key)
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError) as e:
+        print(f"error: could not fetch catalog from {base_url}: {e}", file=sys.stderr)
+        print("is the proxy running? systemctl --user start maple-proxy", file=sys.stderr)
+        return 2
+    if not models:
+        print("error: catalog returned zero chat models; refusing to write", file=sys.stderr)
+        return 2
+
+    # Outage guard: compare against what the configs list now.
+    stale_files = []
+    if not args.pi_only:
+        try:
+            with open(OMP_OUT, encoding="utf-8") as f:
+                omp_ids = omp_section_ids(f.read())
+        except FileNotFoundError:
+            omp_ids = []
+        if omp_ids and len(models) < len(omp_ids) * MIN_RETAINED_FRACTION:
+            print(
+                f"error: catalog lists {len(models)} models but {OMP_OUT} has {len(omp_ids)} — "
+                "looks like a partial outage; refusing to clobber",
+                file=sys.stderr,
+            )
+            return 2
+    if not args.omp_only:
+        pi_ids = pi_provider_ids(PI_OUT)
+        if pi_ids and len(models) < len(pi_ids) * MIN_RETAINED_FRACTION:
+            print(
+                f"error: catalog lists {len(models)} models but {PI_OUT} has {len(pi_ids)} — "
+                "looks like a partial outage; refusing to clobber",
+                file=sys.stderr,
+            )
+            return 2
+
+    if args.check:
+        if not args.pi_only:
+            with open(OMP_OUT, encoding="utf-8") as f:
+                if omp_section_ids(f.read()) != [m["id"] for m in models]:
+                    stale_files.append(OMP_OUT)
+        if not args.omp_only and pi_provider_ids(PI_OUT) != [m["id"] for m in models]:
+            stale_files.append(PI_OUT)
+        if stale_files:
+            print("stale: " + ", ".join(stale_files) + " — run maple-model-refresh")
+            return 1
+        print("up to date")
+        return 0
+
+    changed = False
+    if not args.pi_only:
+        changed |= refresh_omp(models, base_url)
+    if not args.omp_only:
+        changed |= refresh_pi(models, base_url)
+    if not changed:
+        print("both configs already current")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
