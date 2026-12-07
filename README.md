@@ -32,10 +32,25 @@ Settings live in `llm-bench/config.sh`. Override any of them in the environment,
 | `GPU_ENV` | Extra environment for those containers, for example `HSA_OVERRIDE_GFX_VERSION=10.3.0` on gfx1031 |
 | `GPU_SYSFS` | sysfs directory of the GPU, for VRAM readings (AMD) |
 | `RESULTS` | Where results go |
+| `GUIDELLM`, `GUIDELLM_TOKENIZER`, `GUIDELLM_TOKENIZER_REVISION` | GuideLLM executable, matching Hugging Face tokenizer or local path, and optional tokenizer revision |
 
 Every script that reloads a model first waits until the model has been idle for `IDLE_MINUTES` (default 10). Scripts that stop production restart it on any exit, including Ctrl-C. On RDNA2, overfilling VRAM can deadlock the amdgpu driver instead of failing with an error; keep about 500 MiB free.
 
 Needs `podman` and `python3`. `add_model.py` needs PyYAML, the agent runs need [Pi](https://pi.dev), and `generalbench.sh` needs lm-eval with its `api` and `ifeval` extras.
+
+The default speed and A/B runners require [GuideLLM](https://github.com/vllm-project/guidellm).
+One CPU-only installation is:
+
+```sh
+uv tool install --python 3.13 --index https://download.pytorch.org/whl/cpu \
+  --index-strategy unsafe-best-match --with 'torch==2.9.1+cpu' \
+  --with 'datasets<5.1' 'guidellm==0.7.0'
+```
+
+Set `GUIDELLM_TOKENIZER` to the tokenizer for the model under test. Set
+`GUIDELLM_TOKENIZER_REVISION` to a pinned Hugging Face revision when using a
+repository rather than a local tokenizer. GuideLLM writes JSON including prompts
+and responses; keep results private if using non-synthetic inputs.
 
 ### Shared
 
@@ -47,7 +62,9 @@ Needs `podman` and `python3`. `add_model.py` needs PyYAML, the agent runs need [
 
 - **`speed.py`, `ctxprobe.py LABEL TOKENS`**: time a short prompt and one of TOKENS tokens. They report prompt reading and generation speed separately, because the two react differently to almost every setting.
 - **`mtpbench.py SOURCE.py LABEL`**: generation speed and draft acceptance for speculative decoding. Runs three tasks at temperature 0 and 0.6: rewriting SOURCE.py with one function renamed, where drafts from the context pay off; writing fresh code, where they do not; and a short explanation with thinking on, the shape of an ordinary chat.
-- **`speedbench.sh MODEL SOURCE.py [RESTORE]`**: loads MODEL, runs `ctxprobe.py` and `mtpbench.py`, records peak VRAM, then reloads RESTORE.
+- **`speedbench.sh MODEL SOURCE.py [RESTORE]`**: loads MODEL, runs `ctxprobe.py`, `mtpbench.py` and GuideLLM, records peak VRAM, then reloads RESTORE.
+- **`guidellm.py MODEL OUTPUT_DIR`**: the default speed runners call this for 1,024- and 8,192-token synthetic prompts, at concurrency 1 and 2, eight requests per cell. `GUIDELLM_CONTEXTS`, `GUIDELLM_CONCURRENCIES`, `GUIDELLM_REQUESTS`, and `GUIDELLM_OUTPUT_TOKENS` override those defaults. It uses llama-swap directly, disables prompt caching and thinking, and permits EOS. JSON preserves requests, latencies and configuration. The printed output-token rate is completed output tokens divided by total elapsed wall time; GuideLLM's displayed token-rate statistic uses a different calculation. These synthetic client-side results are not comparable to `mtpbench.py`'s server-side decode speed.
+  Prompt lengths exclude the chat template; sampling uses the server defaults. The benchmark client consumes CPU on the machine that runs it, so keep its placement and other load consistent across comparisons. Eight requests per cell are a quick regression check, not enough for reliable tail percentiles.
 - **`splitbench.sh`**: finds the lowest `--n-cpu-moe` the card survives. Moves one expert layer to the GPU per step, probes a long prompt at each step, and stops before free VRAM falls under 900 MiB. Restores the config afterwards.
 - **`abtest.sh SOURCE.py`**: compares a candidate llama-swap image (`IMG`) with the running one, on the same model and config. Tries each speculative-decoding variant in `VARIANTS` (`same`, `adaptive`, `adaptive-ngram`, `adaptive-ngram64`, `mtp`, `mtp2`, `mtp2-ngram`; `mtp2` drafts at most 2 MTP tokens; `ngram-auto` leaves the n-gram draft length to llama.cpp; `dspark`, `dspark-n7` and `dspark-ngram` replace MTP with the DSpark drafter `DRAFT_MODEL` from `MODELS_DIR`). `arena-ncmoeN`, for rdna-boosts images, moves N layers' experts to system RAM and asks for an `ARENA_MIB` (default 2000) MoE expert cache in the VRAM freed. Each variant's server log is kept next to its results. Processes named in `PAUSE` are paused with SIGSTOP for the run, so CPU-heavy jobs do not skew it.
 - **`prefilldepth.sh LABEL=IMAGE[,ENV=VALUE]...`**: llama-bench prompt reading at depth 0, 32K and 100K for each image and environment switch, with llama-swap stopped so each run owns the GPU. Takes `MODEL_FILE`, `BENCH_ARGS` and `N_CPU_MOE`. Use it to test a patched llama.cpp build or a kernel flag in isolation.

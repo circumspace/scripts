@@ -11,6 +11,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 SOURCE=$1
 : "${IMG:?set IMG to the candidate image}"
 : "${SWAP_UNIT:?set SWAP_UNIT to the systemd --user unit that runs llama-swap}"
+: "${GUIDELLM:=guidellm}"
+: "${GUIDELLM_TOKENIZER:?set GUIDELLM_TOKENIZER to the model tokenizer}"
+command -v "$GUIDELLM" >/dev/null || { echo "GuideLLM not found: $GUIDELLM" >&2; exit 1; }
 : "${PROD_SPEC:=--spec-type draft-mtp,ngram-mod --spec-ngram-mod-n-max 256}"
 : "${VARIANTS:=same adaptive adaptive-ngram}"
 PORT=${LLAMA_SWAP##*:}
@@ -19,11 +22,17 @@ mkdir -p "$OUT"
 bench() {
   local label=$1 peak
   peak=$(vram); log "$label loaded, VRAM $peak/$(vram_total) MiB"
-  ( MODEL=$MODEL python3 "$HERE/ctxprobe.py" "$label" "${DEEP:-100000}"
-    MODEL=$MODEL python3 "$HERE/mtpbench.py" "$SOURCE" "$label" ) > "$OUT/$label.json" 2>&1 &
+  ( set -e
+    MODEL=$MODEL python3 "$HERE/ctxprobe.py" "$label" "${DEEP:-100000}"
+    MODEL=$MODEL python3 "$HERE/mtpbench.py" "$SOURCE" "$label"
+    GUIDELLM=$GUIDELLM GUIDELLM_TOKENIZER=$GUIDELLM_TOKENIZER LLAMA_SWAP=$LLAMA_SWAP \
+      python3 "$HERE/guidellm.py" "$MODEL" "$OUT/$label-guidellm" ) > "$OUT/$label.json" 2>&1 &
   local pid=$!
   while kill -0 $pid 2>/dev/null; do v=$(vram); [ "$v" -gt "$peak" ] && peak=$v; sleep 0.5; done
+  local status=0
+  wait "$pid" || status=$?
   log "$label peak VRAM $peak/$(vram_total) MiB"; tee -a "$OUT/run.log" < "$OUT/$label.json"
+  return "$status"
 }
 PAUSED=()
 PROD_STOPPED=0
@@ -43,7 +52,7 @@ wait_idle "${IDLE_MINUTES:-10}"
 for name in ${PAUSE:-}; do for p in $(pgrep -x "$name"); do kill -STOP "$p" && PAUSED+=("$p"); done; done
 log "paused: ${PAUSED[*]:-none}"
 load "$MODEL" || { log "production $MODEL not ready; aborting"; exit 1; }
-bench production
+bench production || exit 1
 
 PROD_STOPPED=1
 systemctl --user stop "$SWAP_UNIT"
@@ -74,7 +83,7 @@ for v in $VARIANTS; do
   podman run -d --name llm-ab --device /dev/dri --device /dev/kfd "${gpu_env[@]}" "${v_env[@]}" --ulimit memlock=-1:-1 \
     -p "127.0.0.1:$PORT:8080" -v "$MODELS_DIR:/models:ro,z" -v "$OUT/cfg-$v:/config:ro,z" "$IMG" >/dev/null
   if ! load "$MODEL"; then log "candidate-$v did not load"; podman logs --tail 30 llm-ab >> "$OUT/candidate-$v.load.log" 2>&1; continue; fi
-  bench "candidate-$v"
+  bench "candidate-$v" || exit 1
   podman logs llm-ab > "$OUT/candidate-$v.server.log" 2>&1
   grep -E "moe_cache_report|moe_cache_disable|slab_init" "$OUT/candidate-$v.server.log" | tail -5 | tee -a "$OUT/run.log"
 done
